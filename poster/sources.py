@@ -178,6 +178,8 @@ def pick_fact(cfg, used_titles, rng=random, blocked=()):
 WIKIDATA_API = "https://www.wikidata.org/w/api.php"
 HUMAN = "Q5"
 MAX_WORKS = 5
+COMMONS_API = "https://commons.wikimedia.org/w/api.php"
+NOT_THE_PERSON = re.compile(r"(?<![a-z])(?:statue|bust|stamp|mural|plaque|book|cover|medal|award|house|street|bench|museum)s?(?![a-z])", re.I)
 
 
 def _claim_values(entity, prop):
@@ -212,10 +214,21 @@ def _entities(ids, **params):
     return get_json(WIKIDATA_API + "?" + urllib.parse.urlencode(params), timeout=20).get("entities", {})
 
 
-def wiki_person(topic):
-    """{name, photos: [(file name, what it shows)]} when the topic's Wikipedia article is about a person, else None.
+def _depicting(qid, name):
+    """Photos on Wikimedia Commons tagged as showing this person, with their last name in the file name."""
+    params = {"action": "query", "list": "search", "srnamespace": 6, "srlimit": 20, "format": "json", "formatversion": 2,
+              "srsearch": f"haswbstatement:P180={qid} filemime:image/jpeg"}
+    hits = get_json(COMMONS_API + "?" + urllib.parse.urlencode(params), timeout=20).get("query", {}).get("search", [])
+    files = [h["title"].removeprefix("File:") for h in hits]
+    last = name.split()[-1].lower()
+    return [f for f in files if last in f.lower() and not NOT_THE_PERSON.search(f)][:5]
 
-    Photos of the person come first, then the main pictures of their notable works (Wikidata P800).
+
+def wiki_person(topic):
+    """{name, photos, works} when the topic's Wikipedia article is about a person, else None.
+
+    `photos` are file names showing the person: the article's, Wikidata's, then others on Wikimedia Commons.
+    `works` are (title, file name) of their notable works' main pictures (Wikidata P800).
     Raises HttpError or OSError when Wikipedia cannot say whether it is a person.
     """
     m = re.match(r"https://en\.wikipedia\.org/wiki/([^?#]+)", topic.get("source_url") or "")
@@ -230,34 +243,35 @@ def wiki_person(topic):
         return None
     name = re.sub(r"\s*\([^)]*\)$", "", pages[0]["title"])
     files = [pages[0].get("pageimage")] + _claim_values(entity, "P18")
-    photos = [(f, name) for f in files if f]
-    works = _claim_values(entity, "P800")[:MAX_WORKS]
+    try:
+        files += _depicting(qid, name)
+    except (HttpError, OSError) as e:  # the article's own photo is still good
+        print(f"Commons search for {name} failed: {e}")
+    works, pictures = _claim_values(entity, "P800")[:MAX_WORKS], []
     if works:
         try:
             linked = _entities(works, props="sitelinks", sitefilter="enwiki")
             titles = [((linked.get(w, {}).get("sitelinks") or {}).get("enwiki") or {}).get("title") for w in works]
             titles = [t for t in titles if t]
-            photos += [(p["pageimage"], re.sub(r"\s*\([^)]*\)$", "", p["title"]))
-                       for p in (_page_images(titles) if titles else []) if p.get("pageimage")]
+            pictures = [(re.sub(r"\s*\([^)]*\)$", "", p["title"]), p["pageimage"])
+                        for p in (_page_images(titles) if titles else []) if p.get("pageimage")]
         except (HttpError, OSError) as e:  # the photos of the person are still good
             print(f"notable works of {name} failed: {e}")
-    unique = {}
-    for f, shows in photos:
-        unique.setdefault(f.replace("_", " "), shows)
-    return {"name": name, "photos": list(unique.items())}
+    return {"name": name, "photos": list(dict.fromkeys(f.replace("_", " ") for f in files if f)), "works": pictures}
 
 
 def photo_info(file_name):
     """The file's download link, type, author and licence from Wikimedia, or None when there is no such file."""
     params = {"action": "query", "prop": "imageinfo", "iiprop": "url|mime|extmetadata", "iiurlwidth": 1280,
-              "iiextmetadatafilter": "Artist|LicenseShortName|LicenseUrl", "format": "json", "formatversion": 2,
+              "iiextmetadatafilter": "Artist|Attribution|Credit|LicenseShortName|LicenseUrl", "format": "json", "formatversion": 2,
               "titles": f"File:{file_name}"}
     pages = get_json(WIKI_API + "?" + urllib.parse.urlencode(params), timeout=20).get("query", {}).get("pages", [])
     info = (pages[0].get("imageinfo") or [None])[0] if pages else None
     if not info:
         return None
     meta = {k: str((v or {}).get("value") or "") for k, v in (info.get("extmetadata") or {}).items()}
-    author = html.unescape(re.sub(r"<(style|script).*?</\1>|<[^>]+>", " ", meta.get("Artist", ""), flags=re.S | re.I))
+    author = next((meta[k] for k in ("Attribution", "Artist", "Credit") if meta.get(k)), "")
+    author = html.unescape(re.sub(r"<(style|script).*?</\1>|<[^>]+>", " ", author, flags=re.S | re.I))
     return {"url": info.get("thumburl") or info.get("url"), "mime": info.get("mime", ""), "page": info.get("descriptionurl", ""),
             "author": re.sub(r"\s+", " ", author).strip(), "license": meta.get("LicenseShortName", "").strip(),
             "license_url": meta.get("LicenseUrl", "").strip()}

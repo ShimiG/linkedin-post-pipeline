@@ -237,7 +237,8 @@ def test_fonts_use_basic_layout_so_hebrew_is_not_reversed_twice():
 
 # --------------------------------------------------------------------------- photos for posts about a person
 WIKI_TOPIC = {"kind": "onthisday", "title": "Bob Kahn was born", "source_url": "https://en.wikipedia.org/wiki/Robert_Kahn_(computer_scientist)"}
-PERSON = {"name": "Bob Kahn", "photos": [("Bob Kahn.jpg", "Bob Kahn"), ("Router.jpg", "Internet")]}
+PERSON = {"name": "Bob Kahn", "photos": ["Bob Kahn.jpg"], "works": [("Internet", "Router.jpg")]}
+ABOUT = "Bob Kahn helped build the Internet."
 
 
 def photo(**kw):
@@ -272,9 +273,11 @@ def test_person_gets_a_credited_photo_even_when_it_is_an_ai_turn(wikimedia):
 
 def test_person_without_a_usable_photo_gets_their_work_then_a_card(wikimedia):
     wikimedia["Bob Kahn.jpg"] = photo(license="CC BY-NC 4.0")
-    assert images.for_draft(CFG, [], WIKI_TOPIC, HE, EN, PROFILE).alt.startswith("Internet.")
+    pic = images.for_draft(CFG, [], WIKI_TOPIC, HE, ABOUT, PROFILE)
+    assert pic.alt.startswith("Internet.") and "CC BY-NC" in pic.notes[0]
+    assert images.for_draft(CFG, [], WIKI_TOPIC, HE, EN, PROFILE).kind == "card"  # this text does not mention it
     wikimedia["Router.jpg"] = photo(mime="image/svg+xml")
-    pic = images.for_draft(CFG, ["card"] * 9, WIKI_TOPIC, HE, EN, PROFILE)
+    pic = images.for_draft(CFG, ["card"] * 9, WIKI_TOPIC, HE, ABOUT, PROFILE)
     assert pic.kind == "card" and "Bob Kahn" in pic.notes[0]
 
 
@@ -303,7 +306,7 @@ def test_only_free_licences(lic, ok):
 
 
 def test_a_photo_that_needs_a_credit_must_have_an_author():
-    for author in ("", "山田太郎", "x" * 200):
+    for author in ("", "山田太郎", "x" * 201):
         with pytest.raises(images.ImageSkip):
             images.photo_credit(photo(author=author))
         assert images.photo_credit(photo(author=author, license="Public domain"))[0] == "Photo: Public domain · Wikimedia Commons"
@@ -315,6 +318,9 @@ def test_wiki_person_reads_photo_and_works(monkeypatch):
         if q["action"] == "wbgetentities" and q["ids"] == "Q1":
             item = lambda v: {"mainsnak": {"datavalue": {"value": v}}, "rank": "normal"}
             return {"entities": {"Q1": {"claims": {"P31": [item({"id": "Q5"})], "P18": [item("Bob Kahn.jpg")], "P800": [item({"id": "Q2"})]}}}}
+        if q.get("list") == "search":
+            assert "P180=Q1" in q["srsearch"]
+            return {"query": {"search": [{"title": f"File:{t}"} for t in ("Kahn 2013.jpg", "Kahn statue.jpg", "Panel.jpg")]}}
         if q["action"] == "wbgetentities":
             return {"entities": {"Q2": {"sitelinks": {"enwiki": {"title": "Internet"}}}}}
         if q["titles"] == "Internet":
@@ -323,7 +329,7 @@ def test_wiki_person_reads_photo_and_works(monkeypatch):
         return {"query": {"redirects": [{"from": q["titles"], "to": "Bob Kahn"}],
                           "pages": [{"title": "Bob Kahn", "pageimage": "Bob_Kahn.jpg", "pageprops": {"wikibase_item": "Q1"}}]}}
     monkeypatch.setattr(sources, "get_json", fake)
-    assert sources.wiki_person(WIKI_TOPIC) == PERSON
+    assert sources.wiki_person(WIKI_TOPIC) == {**PERSON, "photos": ["Bob Kahn.jpg", "Kahn 2013.jpg"]}
     assert sources.wiki_person(TOPIC) is None
 
 
@@ -337,3 +343,21 @@ def test_approve_posts_the_photo_with_its_credit(repo, board, monkeypatch):
     review.approve({**CFG, "publish_mode": "linkedin"}, issue)
     assert sent["image"] == b"IMG"
     assert "Source: https://en.wikipedia.org/wiki/X\nPhoto: Jane Roe, CC BY 4.0" in board[0][1][1]
+
+
+def test_a_map_of_a_mentioned_work_is_not_used(wikimedia, monkeypatch):
+    person = {"name": "Bob Kahn", "photos": [], "works": [("Internet", "Internet logical map.jpg")]}
+    monkeypatch.setattr(sources, "wiki_person", lambda topic: person)
+    assert images.for_draft(CFG, [], WIKI_TOPIC, HE, ABOUT, PROFILE).kind == "card"
+
+
+def test_authors_in_other_alphabets_are_credited():
+    assert "Иван Петров" in images.photo_credit(photo(author="Иван Петров"))[0]
+    drawn, links = images.photo_credit(photo(author="山田太郎 (Taro Yamada)"))
+    assert "(Taro Yamada)" in drawn and "山田太郎" in links
+
+
+def test_file_names_are_matched_on_whole_words():
+    assert images.NOT_A_PHOTO.search("Arpanet_logical_map,_march_1977.png") and sources.NOT_THE_PERSON.search("Kahn statue.jpg")
+    assert not images.NOT_A_PHOTO.search("Photograph of Kahn in Silicon Valley.jpg")
+    assert not sources.NOT_THE_PERSON.search("Kahn at Facebook, Discovery event.jpg")

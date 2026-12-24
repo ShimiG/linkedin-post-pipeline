@@ -14,7 +14,7 @@ If any layer says no, the draft gets a card and the review notes say why. You se
 before anything is posted, and `/image card`, `/image ai`, `/image photo` or `/image none` changes it.
 
 A post about a person (its Wikipedia article is about one) is there to honor them, so it gets a real photo instead,
-whichever draft's turn it is: of the person, or else of one of their notable works, and a card when neither exists.
+whichever draft's turn it is: of the person, or else of a notable work of theirs that the post mentions, or else a card.
 It never gets a generated image by itself. Only public domain, CC0, CC BY and CC BY-SA photos are used, uncropped, with
 the credit drawn under the photo and its links added to the source line for the first comment.
 """
@@ -35,6 +35,7 @@ from .config import ROOT, prompt_text
 from .http import HttpError, request
 
 FONT = ROOT / "fonts" / "Heebo.ttf"
+WIDE_FONT = ROOT / "fonts" / "Roboto-Regular.ttf"  # the same Latin letters, plus the Greek and Cyrillic that Heebo lacks
 SIZE = 1080
 PAD = 90
 C1, C2 = (79, 70, 229), (13, 148, 136)  # the app logo's gradient: indigo -> teal
@@ -146,10 +147,10 @@ def hook_of(en):
 
 
 # --------------------------------------------------------------------------- the card
-def _font(size, weight="Bold"):
+def _font(size, weight="Bold", path=FONT):
     # BASIC layout: Pillow does no bidi of its own, so python-bidi alone orders the Hebrew. With Pillow's raqm engine
     # (present on Linux runners, not on a default Mac) the text would be reversed twice.
-    f = ImageFont.truetype(str(FONT), size, layout_engine=ImageFont.Layout.BASIC)
+    f = ImageFont.truetype(str(path), size, layout_engine=ImageFont.Layout.BASIC)
     try:
         f.set_variation_by_name(weight)
     except (OSError, ValueError):
@@ -183,10 +184,10 @@ def _wrap(draw, text, font, width, rtl):
     return lines + [cur] if cur else lines
 
 
-def _fit(draw, text, sizes, width, rtl, max_lines, weight="Bold"):
+def _fit(draw, text, sizes, width, rtl, max_lines, weight="Bold", path=FONT):
     """The largest font size at which the text fits in max_lines; at the smallest size, extra lines end in an ellipsis."""
     for size in sizes:
-        f = _font(size, weight)
+        f = _font(size, weight, path)
         lines = _wrap(draw, text, f, width, rtl)
         if len(lines) <= max_lines:
             return f, size, lines
@@ -331,12 +332,13 @@ def ai_picture(cfg, topic, en):
 
 
 # --------------------------------------------------------------------------- the photo of a person
-FREE_LICENSE = re.compile(r"^(?:public domain|cc0\b.*|cc[ -]by(?:[ -]sa)?[ -]\d.*)$", re.I)   # not NC, ND or GFDL
-PUBLIC_DOMAIN = re.compile(r"^(?:public domain|cc0\b)", re.I)
+FREE_LICENSE = re.compile(r"^(?:public domain|no restrictions|attribution|copyrighted free use|cc0\b.*|cc[ -]by(?:[ -]sa)?[ -]\d.*)$", re.I)   # not NC, ND or GFDL
+PUBLIC_DOMAIN = re.compile(r"^(?:public domain|no restrictions|copyrighted free use|cc0\b)", re.I)
 PHOTO_TYPES = ("image/jpeg", "image/png", "image/tiff")   # logos and diagrams are mostly SVG
-NOT_A_PHOTO = re.compile(r"signature|autograph|logo|icon|diagram|screenshot|grave|tomb|headstone|coat of arms", re.I)
-UNDRAWABLE = re.compile(r"[^\u0020-\u024f\u0590-\u05ff\u2010-\u2026\u20ac]")   # letters the Heebo font does not have
-MAX_AUTHOR = 150
+NOT_A_PHOTO = re.compile(r"(?<![a-z])(?:signature|autograph|logo|icon|diagram|map|chart|graph|plot|schema|schematic|screenshot|grave|tomb|headstone|coat of arms)s?(?![a-z])", re.I)
+WIDE = re.compile(r"[\u0370-\u04ff\u1e00-\u1eff]")   # letters only the wide font has
+UNDRAWABLE = re.compile(r"[^\u0020-\u024f\u0370-\u04ff\u0590-\u05ff\u1e00-\u1eff\u2010-\u2026\u20ac]")   # letters neither font has
+MAX_AUTHOR = 200
 
 
 def photo_credit(info):
@@ -344,11 +346,12 @@ def photo_credit(info):
     lic, author = info["license"], plain(info["author"])
     if not FREE_LICENSE.match(lic):
         raise ImageSkip(f"its licence is \"{lic or 'unknown'}\"")
-    if not author or len(author) > MAX_AUTHOR or UNDRAWABLE.search(author):
+    short = re.sub(r"\s+", " ", UNDRAWABLE.sub("", author)).strip()   # a name also written in Latin letters keeps that part
+    if len(short) > MAX_AUTHOR or len(re.findall(r"[^\W\d_]", short)) < 3:
         if not PUBLIC_DOMAIN.match(lic):
-            raise ImageSkip("its author cannot be credited under the photo")
-        author = ""
-    drawn = "Photo: " + " · ".join(x for x in (author, lic, "Wikimedia Commons") if x)
+            raise ImageSkip(f"its author cannot be credited under the photo (\"{author[:60]}\")")
+        short = ""
+    drawn = "Photo: " + " · ".join(x for x in (short, lic, "Wikimedia Commons") if x)
     links = "Photo: " + ", ".join(x for x in (author, lic) if x)
     if info["license_url"]:
         links += f" ({info['license_url']})"
@@ -373,11 +376,11 @@ def render_photo(raw, shows, credit):
     d.rectangle((x - 6, y - 6, x + photo.width + 5, y + photo.height + 5), fill=WHITE)
     img.paste(photo, (x, y))
     y = bottom + 28
-    if shows and not UNDRAWABLE.search(shows):
+    if shows and not UNDRAWABLE.search(shows) and not WIDE.search(shows):
         nf, _, lines = _fit(d, shows, (46, 38, 32), width, False, 1)
         d.text((SIZE // 2, y), lines[0], font=nf, fill=WHITE, anchor="ma")
     y += 64
-    cf, size, lines = _fit(d, credit, (26, 22), width, False, 3, "Regular")
+    cf, size, lines = _fit(d, credit, (26, 22), width, False, 3, "Regular", WIDE_FONT if WIDE.search(credit) else FONT)
     for line in lines:
         d.text((SIZE // 2, y), get_display(line, base_dir="L"), font=cf, fill=(255, 255, 255, 225), anchor="ma")
         y += round(size * 1.3)
@@ -386,22 +389,32 @@ def render_photo(raw, shows, credit):
     return out.getvalue()
 
 
-def photo_picture(person):
-    """The first usable photo of the person or their work. Raises ImageSkip when there is none."""
+def mentions(text, title):
+    return bool(re.search(rf"(?<!\w){re.escape(title)}(?!\w)", text or "", re.I))
+
+
+def photo_picture(person, en):
+    """The first usable photo of the person, or of a work of theirs that the post mentions. Raises ImageSkip when there is none.
+
+    A photo of a work comes with a note on why the person's own photos were passed over.
+    """
     why = []
-    for name, shows in person["photos"]:
+    for name, shows in ([(f, person["name"]) for f in person["photos"]]
+                        + [(f, title) for title, f in person["works"] if mentions(en, title)]):
         try:
             if NOT_A_PHOTO.search(name):
                 raise ImageSkip("it is not a photo")
             info = sources.photo_info(name)
-            if not info or not info["url"] or info["mime"] not in PHOTO_TYPES:
+            if not info or not info["url"] or info["mime"] not in (PHOTO_TYPES if shows == person["name"] else PHOTO_TYPES[:1]):
                 raise ImageSkip("it is not a photo")
             drawn, links = photo_credit(info)
             raw = request("GET", info["url"], headers={"Accept": "image/*"}, timeout=60, binary=True)[2]
-            return Picture("photo", render_photo(raw, shows, drawn), "jpg", alt=f"{shows}. {drawn}"[:300], credit=links)
+            return Picture("photo", render_photo(raw, shows, drawn), "jpg", alt=f"{shows}. {drawn}"[:300], credit=links,
+                           notes=[f"The photo shows {shows}, because no photo of {person['name']} could be used ({'; '.join(why) or 'none listed'})."]
+                           if shows != person["name"] else [])
         except (ImageSkip, HttpError, OSError) as e:
             why.append(f"{name}: {str(e)[:120]}")
-    raise ImageSkip(f"no free photo of {person['name']} or their work could be used" + (f" ({'; '.join(why)})" if why else ""))
+    raise ImageSkip(f"no free photo of {person['name']} or of a work this post mentions could be used" + (f" ({'; '.join(why)})" if why else ""))
 
 
 # --------------------------------------------------------------------------- entry points
@@ -426,7 +439,7 @@ def make(cfg, want, topic, he, en, profile, person=None):
             person = person or sources.wiki_person(topic)
             if not person:
                 raise ImageSkip("this post's source is not a Wikipedia article about a person")
-            return photo_picture(person)
+            return photo_picture(person, en)
         except (ImageSkip, HttpError, OSError) as e:
             notes.append(f"Card instead of a photo: {str(e)[:500]}.")
     if want == "ai":
