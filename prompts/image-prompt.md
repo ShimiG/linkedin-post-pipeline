@@ -1,4 +1,4 @@
-# Image prompt (AI illustration for about one post in five)
+# Image prompt (AI illustration for about one post in three)
 
 Used by `poster/images.py` when a draft is chosen for an AI image (`images.ai_every` in `config.yml`). Only the text between the markers is sent as the system prompt; the user message is the post's title and English text. Before this call, the code has already checked the post for sensitive words; after it, the code checks the prompt for the same words and appends a fixed style line (flat vector, brand colours, no people, no text, no logos, no flags). If `safe` is false, or any check fails, the draft gets a branded card instead.
 

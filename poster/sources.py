@@ -174,6 +174,95 @@ def pick_fact(cfg, used_titles, rng=random, blocked=()):
     return None
 
 
+# --------------------------------------------------------------------------- photos for posts about a person
+WIKIDATA_API = "https://www.wikidata.org/w/api.php"
+HUMAN = "Q5"
+MAX_WORKS = 5
+
+
+def _claim_values(entity, prop):
+    """The plain values of a Wikidata property: file names, or the ids of linked items."""
+    out = []
+    for c in (entity.get("claims") or {}).get(prop) or []:
+        v = ((c.get("mainsnak") or {}).get("datavalue") or {}).get("value")
+        v = v.get("id") if isinstance(v, dict) else v
+        if v and c.get("rank") != "deprecated":
+            out.append(v)
+    return out
+
+
+def _page_images(titles):
+    """Wikipedia pages with their Wikidata id and main image, in the order asked for. Only freely licensed images."""
+    params = {"action": "query", "prop": "pageprops|pageimages", "ppprop": "wikibase_item", "piprop": "name", "pilicense": "free",
+              "pilimit": len(titles), "redirects": 1, "format": "json", "formatversion": 2, "titles": "|".join(titles)}
+    q = get_json(WIKI_API + "?" + urllib.parse.urlencode(params), timeout=20).get("query", {})
+    pages = {p.get("title"): p for p in q.get("pages", []) if not p.get("missing")}
+    renamed = {r["from"]: r["to"] for r in q.get("normalized", []) + q.get("redirects", [])}
+    out = []
+    for t in titles:
+        for _ in range(3):  # normalized, then redirected
+            t = renamed.get(t, t)
+        if t in pages:
+            out.append(pages[t])
+    return out
+
+
+def _entities(ids, **params):
+    params = {"action": "wbgetentities", "ids": "|".join(ids), "format": "json", **params}
+    return get_json(WIKIDATA_API + "?" + urllib.parse.urlencode(params), timeout=20).get("entities", {})
+
+
+def wiki_person(topic):
+    """{name, photos: [(file name, what it shows)]} when the topic's Wikipedia article is about a person, else None.
+
+    Photos of the person come first, then the main pictures of their notable works (Wikidata P800).
+    Raises HttpError or OSError when Wikipedia cannot say whether it is a person.
+    """
+    m = re.match(r"https://en\.wikipedia\.org/wiki/([^?#]+)", topic.get("source_url") or "")
+    if not m:
+        return None
+    pages = _page_images([urllib.parse.unquote(m.group(1)).replace("_", " ")])
+    qid = (pages[0].get("pageprops") or {}).get("wikibase_item") if pages else None
+    if not qid:
+        return None
+    entity = _entities([qid], props="claims").get(qid, {})
+    if HUMAN not in _claim_values(entity, "P31"):
+        return None
+    name = re.sub(r"\s*\([^)]*\)$", "", pages[0]["title"])
+    files = [pages[0].get("pageimage")] + _claim_values(entity, "P18")
+    photos = [(f, name) for f in files if f]
+    works = _claim_values(entity, "P800")[:MAX_WORKS]
+    if works:
+        try:
+            linked = _entities(works, props="sitelinks", sitefilter="enwiki")
+            titles = [((linked.get(w, {}).get("sitelinks") or {}).get("enwiki") or {}).get("title") for w in works]
+            titles = [t for t in titles if t]
+            photos += [(p["pageimage"], re.sub(r"\s*\([^)]*\)$", "", p["title"]))
+                       for p in (_page_images(titles) if titles else []) if p.get("pageimage")]
+        except (HttpError, OSError) as e:  # the photos of the person are still good
+            print(f"notable works of {name} failed: {e}")
+    unique = {}
+    for f, shows in photos:
+        unique.setdefault(f.replace("_", " "), shows)
+    return {"name": name, "photos": list(unique.items())}
+
+
+def photo_info(file_name):
+    """The file's download link, type, author and licence from Wikimedia, or None when there is no such file."""
+    params = {"action": "query", "prop": "imageinfo", "iiprop": "url|mime|extmetadata", "iiurlwidth": 1280,
+              "iiextmetadatafilter": "Artist|LicenseShortName|LicenseUrl", "format": "json", "formatversion": 2,
+              "titles": f"File:{file_name}"}
+    pages = get_json(WIKI_API + "?" + urllib.parse.urlencode(params), timeout=20).get("query", {}).get("pages", [])
+    info = (pages[0].get("imageinfo") or [None])[0] if pages else None
+    if not info:
+        return None
+    meta = {k: str((v or {}).get("value") or "") for k, v in (info.get("extmetadata") or {}).items()}
+    author = html.unescape(re.sub(r"<(style|script).*?</\1>|<[^>]+>", " ", meta.get("Artist", ""), flags=re.S | re.I))
+    return {"url": info.get("thumburl") or info.get("url"), "mime": info.get("mime", ""), "page": info.get("descriptionurl", ""),
+            "author": re.sub(r"\s+", " ", author).strip(), "license": meta.get("LicenseShortName", "").strip(),
+            "license_url": meta.get("LicenseUrl", "").strip()}
+
+
 # --------------------------------------------------------------------------- Wikipedia "On this day"
 def keyword_hits(keywords, text):
     """Keywords found in text as whole words. ALL-CAPS keywords (AI, IBM) must match exactly; the rest ignore case

@@ -1,5 +1,5 @@
 """Runs when the repo owner comments on a `draft` issue: /approve [hebrew|english|both] [anyway],
-/schedule [hebrew|english|both] <dd/mm/yyyy HH:MM | next>, /unschedule [version], /reject, /rewrite <instruction>, /image [card|ai|none].
+/schedule [hebrew|english|both] <dd/mm/yyyy HH:MM | next>, /unschedule [version], /reject, /rewrite <instruction>, /image [card|ai|photo|none].
 
 With bilingual.publish: separate, each language is its own LinkedIn post: the draft holds both, and /approve or
 /schedule names the one to post. The issue stays open until both are out (or you close it).
@@ -22,7 +22,7 @@ SCHEDULE_CANCELLED = "The schedule is cancelled. Fix it, then comment `/approve`
 HELP = ("Commands: **`/approve hebrew`** or **`/approve english`** publishes that version now (**`/approve both`**: one post, Hebrew first), "
         "**`/schedule hebrew next`** publishes it at its next good time slot, **`/schedule english dd/mm/yyyy HH:MM`** at a time you pick "
         "(**`/unschedule`** cancels), **`/reject`** drops this post, **`/block`** (or **`/block site`**) drops it and never uses that source again, "
-        "**`/rewrite <what to change>`** asks the AI for a new version, **`/image`** makes a new image (**`/image card`**, **`/image ai`**, "
+        "**`/rewrite <what to change>`** asks the AI for a new version, **`/image`** makes a new image (**`/image card`**, **`/image ai`**, **`/image photo`**, "
         "**`/image none`**), **`/example`** saves it as a writing example.")
 REPLY_TIP = ("\n\n:speech_balloon: **Stay for the first hour:** reply to comments as they come in. Early replies are what LinkedIn "
              "weighs most when it decides who else sees the post.")
@@ -170,7 +170,9 @@ def approve(cfg, issue, arg="", scheduled=False):
         clear_schedule(issue, None if lang == "both" else lang)  # approved early: nothing left for the scheduled run
     lead = ":alarm_clock: Scheduled time reached. " if scheduled else ""
     img = gh.parse_image(issue.get("body"))
-    has_image = img.get("kind") in ("card", "ai") and img.get("path")
+    has_image = img.get("kind") in ("card", "ai", "photo") and img.get("path")
+    if has_image and img.get("credit"):
+        link_line += f"\n{img['credit']}"
 
     if cfg["publish_mode"] != "linkedin":
         gh.comment(n, lead + "**Simulated** (publish_mode is `simulated`), nothing was posted. This is what would go out"
@@ -411,19 +413,19 @@ def title_of(issue):
 
 
 def image(cfg, issue, arg):
-    """/image [card|ai|none]: a new image of the same kind (a card if there was none), or switch kind."""
+    """/image [card|ai|photo|none]: a new image of the same kind (a card if there was none), or switch kind."""
     n, labels = issue["number"], {l["name"] for l in issue.get("labels", [])}
     arg = arg.lower().strip()
     if "published" in labels and not remaining(issue):
         return gh.comment(n, "Already published, the image can't change now.")
-    if arg not in ("", "card", "ai", "none"):
-        return gh.comment(n, "Use **`/image`** for a new image, **`/image card`**, **`/image ai`** or **`/image none`**.")
+    if arg not in ("", "card", "ai", "photo", "none"):
+        return gh.comment(n, "Use **`/image`** for a new image, **`/image card`**, **`/image ai`**, **`/image photo`** or **`/image none`**.")
     body = issue.get("body") or ""
     current = gh.parse_image(body).get("kind")
     if arg == "none":
         info, notes = {"kind": "none"}, []
     else:
-        want = arg or (current if current in ("card", "ai") else "card")
+        want = arg or (current if current in ("card", "ai", "photo") else "card")
         topic = gh.parse_meta(body).get("topic") or {"kind": "news", "title": title_of(issue)}
         he, en = gh.parse_parts(body)
         if not en:
@@ -438,7 +440,8 @@ def image(cfg, issue, arg):
     except ValueError:
         return gh.comment(n, ":x: I can't find the post markers in this issue, so I can't attach an image.")
     gh.update_issue(n, body=new_body)
-    said = {"none": "Image removed: the post goes out as text only.", "card": "New card above.", "ai": "New AI illustration above."}[info["kind"]]
+    said = {"none": "Image removed: the post goes out as text only.", "card": "New card above.", "ai": "New AI illustration above.",
+            "photo": "Photo above."}[info["kind"]]
     gh.comment(n, said + "".join(f"\n- {x}" for x in notes))
 
 

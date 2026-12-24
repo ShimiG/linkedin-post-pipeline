@@ -151,9 +151,8 @@ def picture(cfg, h, topic, draft, profile, title, notes):
     """Make and store the draft's image. Never stops the draft: a failure means no image and a review note."""
     if not (cfg.get("images") or {}).get("enabled", True):
         return None
-    want = images.choose(cfg, h.image_kinds)
     try:
-        pic = images.make(cfg, want, topic, draft.post_text_he, draft.post_text, profile)
+        pic = images.for_draft(cfg, h.image_kinds, topic, draft.post_text_he, draft.post_text, profile)
         notes.extend(pic.notes)
         if DRY:
             path = os.path.join(os.environ.get("RUNNER_TEMP") or "/tmp", f"post-image.{pic.ext}")

@@ -247,7 +247,7 @@ def post_section(he, en, separate=False):
 
 
 def parse_image(body):
-    """The draft's image info ({kind, path, branch, alt, prompt}), or {} when it has none."""
+    """The draft's image info ({kind, path, branch, alt, prompt, credit}), or {} when it has none."""
     m = IMAGE_RE.search(body or "")
     if not m:
         return {}
@@ -261,16 +261,18 @@ def image_section(info):
     """The image block of an issue. `info` None means the draft has no image block at all (older drafts)."""
     kind = (info or {}).get("kind") or "none"
     if kind == "none":
-        inner = "**Image:** none, the post goes out as text only. **`/image`** adds a card, **`/image ai`** an AI illustration."
+        inner = "**Image:** none, the post goes out as text only. **`/image`** adds a card, **`/image ai`** an AI illustration, **`/image photo`** a photo of the person it is about."
     else:
-        what = "branded card" if kind == "card" else "AI illustration"
+        what = {"card": "branded card", "photo": "a real photo, from Wikimedia Commons"}.get(kind, "AI illustration")
         inner = (f"**Image** ({what}), posted with the text:\n\n"
                  f"<img src=\"{file_url(info['path'], info['branch'])}\" width=\"420\" alt=\"post image\">")
         if info.get("prompt"):
             inner += f"\n\n<details><summary>Image prompt</summary>\n\n{info['prompt']}\n\n</details>"
+        if info.get("credit"):
+            inner += f"\n\n_{info['credit']}_"
         if kind == "card":
             inner += "\n\n_The card shows the headline and first paragraph. Edited them by hand? **`/image card`** redraws it._"
-        inner += ("\n\n**`/image`** makes a new one, **`/image card`** or **`/image ai`** switches the type, "
+        inner += ("\n\n**`/image`** makes a new one, **`/image card`**, **`/image ai`** or **`/image photo`** (posts about a person) switches the type, "
                   "**`/image none`** posts without an image.")
     data = json.dumps(info or {"kind": "none"}, ensure_ascii=False).replace("-->", "--&gt;")
     return f"{IMG_START}\n{inner}\n<!-- image: {data} -->\n{IMG_END}"

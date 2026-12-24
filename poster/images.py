@@ -11,7 +11,12 @@ but only when every safety layer agrees:
 5. the result is not blank (some models return a black image when their own filter trips).
 
 If any layer says no, the draft gets a card and the review notes say why. You see the image on the draft issue
-before anything is posted, and `/image card`, `/image ai` or `/image none` changes it.
+before anything is posted, and `/image card`, `/image ai`, `/image photo` or `/image none` changes it.
+
+A post about a person (its Wikipedia article is about one) is there to honor them, so it gets a real photo instead,
+whichever draft's turn it is: of the person, or else of one of their notable works, and a card when neither exists.
+It never gets a generated image by itself. Only public domain, CC0, CC BY and CC BY-SA photos are used, uncropped, with
+the credit drawn under the photo and its links added to the source line for the first comment.
 """
 import base64
 import io
@@ -23,9 +28,9 @@ from dataclasses import dataclass, field
 from datetime import date
 
 from bidi.algorithm import get_display
-from PIL import Image, ImageDraw, ImageFont, ImageStat
+from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageStat
 
-from . import gh, llm
+from . import gh, llm, sources
 from .config import ROOT, prompt_text
 from .http import HttpError, request
 
@@ -81,16 +86,17 @@ IMAGE_SCHEMA = {"type": "OBJECT", "required": ["safe", "reason", "prompt"], "pro
 
 
 class ImageSkip(Exception):
-    """The AI image was not made (unsafe, not configured, or the model failed). The draft gets a card instead."""
+    """The AI image or photo was not made (unsafe, not configured, none found, failed). The draft gets a card instead."""
 
 
 @dataclass
 class Picture:
-    kind: str                 # card | ai
+    kind: str                 # card | ai | photo
     data: bytes
     ext: str                  # png | jpg
     alt: str
     prompt: str = ""
+    credit: str = ""          # a photo's author, licence and links, for the first comment
     notes: list = field(default_factory=list)
 
 
@@ -106,7 +112,7 @@ def sensitive(*texts):
 # --------------------------------------------------------------------------- which kind
 def choose(cfg, recent):
     """'ai' or 'card'. `recent` is the image kinds of earlier drafts, newest first (drafts made before images: skipped)."""
-    every = int((cfg.get("images") or {}).get("ai_every", 5) or 0)
+    every = int((cfg.get("images") or {}).get("ai_every", 3) or 0)
     if every <= 0:
         return "card"
     since = 0
@@ -324,10 +330,105 @@ def ai_picture(cfg, topic, en):
     return Picture("ai", data, "jpg", alt=f"Illustration: {hook_of(en)}"[:300], prompt=prompt)
 
 
-# --------------------------------------------------------------------------- one entry point
-def make(cfg, want, topic, he, en, profile):
-    """A Picture of kind `want` (card | ai). An AI image that cannot be made falls back to a card, with a note."""
+# --------------------------------------------------------------------------- the photo of a person
+FREE_LICENSE = re.compile(r"^(?:public domain|cc0\b.*|cc[ -]by(?:[ -]sa)?[ -]\d.*)$", re.I)   # not NC, ND or GFDL
+PUBLIC_DOMAIN = re.compile(r"^(?:public domain|cc0\b)", re.I)
+PHOTO_TYPES = ("image/jpeg", "image/png", "image/tiff")   # logos and diagrams are mostly SVG
+NOT_A_PHOTO = re.compile(r"signature|autograph|logo|icon|diagram|screenshot|grave|tomb|headstone|coat of arms", re.I)
+UNDRAWABLE = re.compile(r"[^\u0020-\u024f\u0590-\u05ff\u2010-\u2026\u20ac]")   # letters the Heebo font does not have
+MAX_AUTHOR = 150
+
+
+def photo_credit(info):
+    """(the line drawn under the photo, the line with links for the first comment). Raises ImageSkip when it cannot be credited."""
+    lic, author = info["license"], plain(info["author"])
+    if not FREE_LICENSE.match(lic):
+        raise ImageSkip(f"its licence is \"{lic or 'unknown'}\"")
+    if not author or len(author) > MAX_AUTHOR or UNDRAWABLE.search(author):
+        if not PUBLIC_DOMAIN.match(lic):
+            raise ImageSkip("its author cannot be credited under the photo")
+        author = ""
+    drawn = "Photo: " + " · ".join(x for x in (author, lic, "Wikimedia Commons") if x)
+    links = "Photo: " + ", ".join(x for x in (author, lic) if x)
+    if info["license_url"]:
+        links += f" ({info['license_url']})"
+    return drawn, f"{links}, {info['page']}" if info["page"] else links
+
+
+def render_photo(raw, shows, credit):
+    """A 1080x1080 JPEG: the whole photo on the brand gradient, with what it shows and the credit under it."""
+    try:
+        photo = ImageOps.exif_transpose(Image.open(io.BytesIO(raw))).convert("RGB")
+    except (OSError, Image.DecompressionBombError):
+        raise ImageSkip("the file could not be read") from None
+    if min(photo.size) < 200:
+        raise ImageSkip(f"it is too small ({photo.width}x{photo.height})")
+    img = _gradient()
+    d = ImageDraw.Draw(img, "RGBA")
+    width = SIZE - 2 * PAD
+    top, bottom = 60, SIZE - 210
+    scale = min(width / photo.width, (bottom - top) / photo.height, 2.5)
+    photo = photo.resize((round(photo.width * scale), round(photo.height * scale)), Image.LANCZOS)
+    x, y = (SIZE - photo.width) // 2, top + (bottom - top - photo.height) // 2
+    d.rectangle((x - 6, y - 6, x + photo.width + 5, y + photo.height + 5), fill=WHITE)
+    img.paste(photo, (x, y))
+    y = bottom + 28
+    if shows and not UNDRAWABLE.search(shows):
+        nf, _, lines = _fit(d, shows, (46, 38, 32), width, False, 1)
+        d.text((SIZE // 2, y), lines[0], font=nf, fill=WHITE, anchor="ma")
+    y += 64
+    cf, size, lines = _fit(d, credit, (26, 22), width, False, 3, "Regular")
+    for line in lines:
+        d.text((SIZE // 2, y), get_display(line, base_dir="L"), font=cf, fill=(255, 255, 255, 225), anchor="ma")
+        y += round(size * 1.3)
+    out = io.BytesIO()
+    img.save(out, "JPEG", quality=92)
+    return out.getvalue()
+
+
+def photo_picture(person):
+    """The first usable photo of the person or their work. Raises ImageSkip when there is none."""
+    why = []
+    for name, shows in person["photos"]:
+        try:
+            if NOT_A_PHOTO.search(name):
+                raise ImageSkip("it is not a photo")
+            info = sources.photo_info(name)
+            if not info or not info["url"] or info["mime"] not in PHOTO_TYPES:
+                raise ImageSkip("it is not a photo")
+            drawn, links = photo_credit(info)
+            raw = request("GET", info["url"], headers={"Accept": "image/*"}, timeout=60, binary=True)[2]
+            return Picture("photo", render_photo(raw, shows, drawn), "jpg", alt=f"{shows}. {drawn}"[:300], credit=links)
+        except (ImageSkip, HttpError, OSError) as e:
+            why.append(f"{name}: {str(e)[:120]}")
+    raise ImageSkip(f"no free photo of {person['name']} or their work could be used" + (f" ({'; '.join(why)})" if why else ""))
+
+
+# --------------------------------------------------------------------------- entry points
+def for_draft(cfg, recent, topic, he, en, profile):
+    """The Picture for a new draft: a real photo when it is about a person, otherwise the kind whose turn it is."""
+    want, person = choose(cfg, recent), None
+    if (cfg.get("images") or {}).get("people_photos", True):
+        try:
+            person = sources.wiki_person(topic)
+        except (HttpError, OSError) as e:  # it may be about a person, so no generated image either
+            pic = make(cfg, "card", topic, he, en, profile)
+            pic.notes.append(f"Card, because Wikipedia did not say whether this post is about a person ({str(e)[:120]}). Comment `/image photo` to try again.")
+            return pic
+    return make(cfg, "photo" if person else want, topic, he, en, profile, person)
+
+
+def make(cfg, want, topic, he, en, profile, person=None):
+    """A Picture of kind `want` (card | ai | photo). One that cannot be made falls back to a card, with a note."""
     notes = []
+    if want == "photo":
+        try:
+            person = person or sources.wiki_person(topic)
+            if not person:
+                raise ImageSkip("this post's source is not a Wikipedia article about a person")
+            return photo_picture(person)
+        except (ImageSkip, HttpError, OSError) as e:
+            notes.append(f"Card instead of a photo: {str(e)[:500]}.")
     if want == "ai":
         try:
             return ai_picture(cfg, topic, en)
@@ -345,4 +446,5 @@ def store(cfg, pic, title):
     path = f"images/{date.today().isoformat()}-{slug}-{secrets.token_hex(3)}.{pic.ext}"
     gh.ensure_branch(branch)
     gh.put_bytes(path, pic.data, f"Post image: {title[:60]}", branch=branch)
-    return {"kind": pic.kind, "path": path, "branch": branch, "alt": pic.alt[:300], "prompt": pic.prompt}
+    info = {"kind": pic.kind, "path": path, "branch": branch, "alt": pic.alt[:300], "prompt": pic.prompt}
+    return {**info, "credit": pic.credit} if pic.credit else info
