@@ -1,6 +1,6 @@
 name: Review command
 
-# /approve, /schedule <dd/mm/yyyy HH:MM>, /unschedule, /reject, /rewrite <instruction>, /image [card|ai|none] on an open `draft` issue; /block [site], /unblock and /example also on closed ones.
+# /approve, /schedule <dd/mm/yyyy HH:MM>, /unschedule, /reject, /rewrite <instruction>, /image [card|ai|photo|none] on an open `draft` issue; /block [site], /unblock and /example also on closed ones.
 on:
   issue_comment:
     types: [created]

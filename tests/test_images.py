@@ -1,10 +1,11 @@
 import base64
 import io
+import urllib.parse
 
 import pytest
 from PIL import Image
 
-from poster import gh, images, linkedin, llm, review
+from poster import gh, images, linkedin, llm, review, sources
 from poster.compose import Draft
 
 CFG = {"publish_mode": "simulated", "llm": {"primary": "groq", "fallback": "gemini"}, "images": {"ai_every": 5},
@@ -232,3 +233,107 @@ def test_characters_without_glyphs_are_replaced():
 
 def test_fonts_use_basic_layout_so_hebrew_is_not_reversed_twice():
     assert images._font(40).layout_engine == images.ImageFont.Layout.BASIC
+
+
+# --------------------------------------------------------------------------- photos for posts about a person
+WIKI_TOPIC = {"kind": "onthisday", "title": "Bob Kahn was born", "source_url": "https://en.wikipedia.org/wiki/Robert_Kahn_(computer_scientist)"}
+PERSON = {"name": "Bob Kahn", "photos": [("Bob Kahn.jpg", "Bob Kahn"), ("Router.jpg", "Internet")]}
+
+
+def photo(**kw):
+    return {"url": "https://upload/x.jpg", "mime": "image/jpeg", "page": "https://commons/File:x.jpg", "author": "Jane Roe",
+            "license": "CC BY-SA 4.0", "license_url": "https://creativecommons.org/licenses/by-sa/4.0", **kw}
+
+
+def big_png(size=(600, 800)):
+    out = io.BytesIO()
+    Image.new("RGB", size, (200, 30, 30)).save(out, "PNG")
+    return out.getvalue()
+
+
+@pytest.fixture
+def wikimedia(monkeypatch):
+    """No text model and no image model may be called; each photo's info can be changed by file name."""
+    infos = {}
+    monkeypatch.setattr(llm, "generate", no_llm)
+    monkeypatch.setattr(images, "cloudflare", no_llm)
+    monkeypatch.setattr(sources, "wiki_person", lambda topic: PERSON if topic.get("source_url") else None)
+    monkeypatch.setattr(sources, "photo_info", lambda name: infos.get(name, photo()))
+    monkeypatch.setattr(images, "request", lambda *a, **k: (200, {}, big_png()))
+    return infos
+
+
+def test_person_gets_a_credited_photo_even_when_it_is_an_ai_turn(wikimedia):
+    pic = images.for_draft(CFG, ["card"] * 9, WIKI_TOPIC, HE, EN, PROFILE)
+    assert pic.kind == "photo" and Image.open(io.BytesIO(pic.data)).size == (1080, 1080)
+    assert pic.credit == "Photo: Jane Roe, CC BY-SA 4.0 (https://creativecommons.org/licenses/by-sa/4.0), https://commons/File:x.jpg"
+    assert "Jane Roe" in pic.alt
+
+
+def test_person_without_a_usable_photo_gets_their_work_then_a_card(wikimedia):
+    wikimedia["Bob Kahn.jpg"] = photo(license="CC BY-NC 4.0")
+    assert images.for_draft(CFG, [], WIKI_TOPIC, HE, EN, PROFILE).alt.startswith("Internet.")
+    wikimedia["Router.jpg"] = photo(mime="image/svg+xml")
+    pic = images.for_draft(CFG, ["card"] * 9, WIKI_TOPIC, HE, EN, PROFILE)
+    assert pic.kind == "card" and "Bob Kahn" in pic.notes[0]
+
+
+def test_no_generated_image_when_wikipedia_does_not_answer(wikimedia, monkeypatch):
+    def down(topic):
+        raise OSError("timed out")
+    monkeypatch.setattr(sources, "wiki_person", down)
+    pic = images.for_draft(CFG, ["card"] * 9, WIKI_TOPIC, HE, EN, PROFILE)
+    assert pic.kind == "card" and "/image photo" in pic.notes[0]
+
+
+def test_other_posts_keep_the_ai_turn(monkeypatch):
+    monkeypatch.setattr(images, "ai_picture", lambda *a: images.Picture("ai", b"x", "jpg", "alt"))
+    assert images.for_draft(CFG, ["card"] * 4, TOPIC, HE, EN, PROFILE).kind == "ai"
+
+
+@pytest.mark.parametrize("lic, ok", [("Public domain", True), ("CC0", True), ("CC BY 2.0", True), ("CC BY-SA 3.0 de", True),
+                                     ("CC BY-NC 2.0", False), ("CC BY-ND 4.0", False), ("CC BY-NC-SA 4.0", False),
+                                     ("GFDL", False), ("", False)])
+def test_only_free_licences(lic, ok):
+    if ok:
+        assert lic in images.photo_credit(photo(license=lic))[0]
+    else:
+        with pytest.raises(images.ImageSkip):
+            images.photo_credit(photo(license=lic))
+
+
+def test_a_photo_that_needs_a_credit_must_have_an_author():
+    for author in ("", "山田太郎", "x" * 200):
+        with pytest.raises(images.ImageSkip):
+            images.photo_credit(photo(author=author))
+        assert images.photo_credit(photo(author=author, license="Public domain"))[0] == "Photo: Public domain · Wikimedia Commons"
+
+
+def test_wiki_person_reads_photo_and_works(monkeypatch):
+    def fake(url, **kw):
+        q = {k: v[0] for k, v in urllib.parse.parse_qs(url.split("?", 1)[1]).items()}
+        if q["action"] == "wbgetentities" and q["ids"] == "Q1":
+            item = lambda v: {"mainsnak": {"datavalue": {"value": v}}, "rank": "normal"}
+            return {"entities": {"Q1": {"claims": {"P31": [item({"id": "Q5"})], "P18": [item("Bob Kahn.jpg")], "P800": [item({"id": "Q2"})]}}}}
+        if q["action"] == "wbgetentities":
+            return {"entities": {"Q2": {"sitelinks": {"enwiki": {"title": "Internet"}}}}}
+        if q["titles"] == "Internet":
+            return {"query": {"pages": [{"title": "Internet", "pageimage": "Router.jpg"}]}}
+        assert q["titles"] == "Robert Kahn (computer scientist)" and q["pilicense"] == "free"
+        return {"query": {"redirects": [{"from": q["titles"], "to": "Bob Kahn"}],
+                          "pages": [{"title": "Bob Kahn", "pageimage": "Bob_Kahn.jpg", "pageprops": {"wikibase_item": "Q1"}}]}}
+    monkeypatch.setattr(sources, "get_json", fake)
+    assert sources.wiki_person(WIKI_TOPIC) == PERSON
+    assert sources.wiki_person(TOPIC) is None
+
+
+def test_approve_posts_the_photo_with_its_credit(repo, board, monkeypatch):
+    sent = {}
+    monkeypatch.setattr(gh, "raw_file", lambda path, ref: b"IMG")
+    monkeypatch.setattr(linkedin, "publish", lambda text, fc, **k: sent.update(k) or ("urn:li:share:1", "https://li/1", None))
+    issue = draft_issue(image={**INFO, "kind": "photo", "credit": "Photo: Jane Roe, CC BY 4.0"})
+    assert "a real photo" in issue["body"]
+    issue["body"] = issue["body"].replace('"angle": ""', '"angle": "", "source_url": "https://en.wikipedia.org/wiki/X"')
+    review.approve({**CFG, "publish_mode": "linkedin"}, issue)
+    assert sent["image"] == b"IMG"
+    assert "Source: https://en.wikipedia.org/wiki/X\nPhoto: Jane Roe, CC BY 4.0" in board[0][1][1]

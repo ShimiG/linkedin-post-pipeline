@@ -35,7 +35,8 @@ post:
 # crime, death, sex, religion...) always get a card: see poster/images.py and prompts/image-prompt.md.
 images:
   enabled: true
-  ai_every: 5                  # 0 = cards only
+  ai_every: 3                  # counted in drafts; 0 = cards only
+  people_photos: true          # posts about a person: a real, freely licensed photo of them or their work, never a generated image
   ai_model: "@cf/black-forest-labs/flux-1-schnell"
   ai_steps: 4
   branch: post-images          # images are committed here, not to main
