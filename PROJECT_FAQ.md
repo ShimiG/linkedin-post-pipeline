@@ -23,9 +23,9 @@ LinkedIn post pipeline contacts the following services. All keys are stored as G
 
 LinkedIn post pipeline does not use a database, a server, paid services or telemetry. It does not connect to or expose any MCP servers.
 
-## How AI was used
+## How AI was used in development
 
-LinkedIn post pipeline was built with AI assistance at every stage, under the author's direction. The author started with research, using AI to explore possible approaches and tools. Based on that research, the author chose the build path and designed a roadmap and a phased build plan together with AI. Development started only after the author approved the plan. Claude Code then generated the code phase by phase. Each phase was broken into many small parts, so the author worked in small, reviewable steps. Throughout development, the author directed the work and tested each change manually. The author configured Claude Code to always explain the reasoning behind every change, and read its full explanation for each one. The author never shares API keys, tokens or other secrets with any AI tool, and the code the author works on with AI contains no credentials.
+LinkedIn post pipeline was built with AI assistance at every stage, under my direction. I started with research, using AI to explore possible approaches and tools. Based on that research I chose the build path and designed a roadmap and phased build plan together with AI. <!-- [PROJECT-SPECIFIC SENTENCE: to be written by Shimi] --> Development started only after I approved the plan. Claude Code then generated the code phase by phase, with each phase broken into many small parts so every change stayed small and reviewable. Throughout development I directed the work and tested each change manually. I configured Claude Code to always explain the reasoning behind every change, and I read its full explanation for each one. I never paste API keys, tokens or other secrets into any AI tool, and the code I work on with AI contains no credentials.
 
 ## Known limitations
 
